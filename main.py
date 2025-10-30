@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Market run with KPI + RSI, multi-year, with monthly/yearly RSI summaries.
 """
@@ -399,3 +398,4 @@ def _rsi_monthwise_summary():
 
 
 _rsi_monthwise_summary()
+
