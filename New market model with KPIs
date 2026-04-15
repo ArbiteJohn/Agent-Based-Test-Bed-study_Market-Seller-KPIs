@@ -1,298 +1,139 @@
 # -*- coding: utf-8 -*-
 """
-Run the market model over multiple years, compute RSI, HHI & Lerner Index,
-and aggregate monthly/yearly.
+Created on Wed Oct  4 13:44:41 2023
+@autor: mjulschm
 """
 
-import sys
-sys.path.append(r"C:\\Users\\mjulschm\\Documents\\diss\\diss_neu")
-from services.market import model
-
+from mpi4py import MPI
+import gc
 import pandas as pd
 import numpy as np
-import logging
-import warnings
-from datetime import timedelta
+import time
+import argparse
+from datetime import datetime, timezone
 from collections import Counter
+import os
+import sys
+import math
+import logging
 
-warnings.simplefilter("ignore", category=FutureWarning)
+import os
+import numpy as np
+import pandas as pd
+from collections import defaultdict
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# feature toggles
-ENABLE_KPI_TIMESTEP = False     # if True -> writes data_results_*.csv
-ENABLE_RSI_TIMESTEP = False     # if True -> writes data_results_rsi_*.csv
-ENABLE_HHI_TIMESTEP = False     # if True -> writes data_results_hhi_*.csv
-ENABLE_LI_TIMESTEP = False      # if True -> writes data_results_li_*.csv
-
-RSI_FILL_ON_FAILURE = True      # if True -> reuse last-good RSI/HHI/LI when step fails
-SIM_YEARS = 3                   # simulation length starting from model.current_date
-
-# failure streak controls
-STOP_ON_FAIL_STREAK = True
-MAX_FAIL_STREAK = 96            # threshold for consecutive failures (example: 96 * 15min = 1 day)
+try:
+    from mpi4py import MPI
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    size = comm.Get_size()
+except ImportError:
+    comm = None
+    rank = 0
+    size = 1
 
 
-# ------------------------------
-# Failure tracking (month/year) + streak limit
-# ------------------------------
-
-class FailureStats:
-    def __init__(self):
-        self.total_ok = 0
-        self.total_fail = 0
-        self.total_filled = 0
-
-        self.consecutive_fail = 0
-        self.observed_max_fail_streak = 0
-
-        # (Y,M) -> dict, Y -> dict
-        self.by_month = {}
-        self.by_year = {}
-
-    def _get_rec(self, dct, key):
-        return dct.setdefault(key, {
-            "ok": 0,
-            "fail": 0,
-            "filled": 0,
-            "max_fail_streak": 0,
-        })
-
-    def record(self, dt, ok: bool, filled: bool):
-        """
-        ok=True  -> successful model.step and real KPI computed
-        ok=False -> model.step exception
-        filled=True -> KPI snapshot fill used on failure (last_good_result)
-        """
-        Y, M = dt.year, dt.month
-
-        mrec = self._get_rec(self.by_month, (Y, M))
-        yrec = self._get_rec(self.by_year, Y)
-
-        if ok:
-            self.total_ok += 1
-            mrec["ok"] += 1
-            yrec["ok"] += 1
-            self.consecutive_fail = 0
-        else:
-            self.total_fail += 1
-            mrec["fail"] += 1
-            yrec["fail"] += 1
-
-            self.consecutive_fail += 1
-            if self.consecutive_fail > self.observed_max_fail_streak:
-                self.observed_max_fail_streak = self.consecutive_fail
-
-            if self.consecutive_fail > mrec["max_fail_streak"]:
-                mrec["max_fail_streak"] = self.consecutive_fail
-            if self.consecutive_fail > yrec["max_fail_streak"]:
-                yrec["max_fail_streak"] = self.consecutive_fail
-
-            if filled:
-                self.total_filled += 1
-                mrec["filled"] += 1
-                yrec["filled"] += 1
-
-    def month_df(self) -> pd.DataFrame:
-        rows = []
-        for (Y, M), rec in sorted(self.by_month.items()):
-            rows.append({
-                "Year": Y,
-                "Month": M,
-                "OK steps": rec["ok"],
-                "Fail steps": rec["fail"],
-                "Filled-on-failure steps": rec["filled"],
-                "Max fail streak (month)": rec["max_fail_streak"],
-            })
-        return pd.DataFrame(rows)
-
-    def year_df(self) -> pd.DataFrame:
-        rows = []
-        for Y, rec in sorted(self.by_year.items()):
-            rows.append({
-                "Year": Y,
-                "OK steps": rec["ok"],
-                "Fail steps": rec["fail"],
-                "Filled-on-failure steps": rec["filled"],
-                "Max fail streak (year)": rec["max_fail_streak"],
-            })
-        return pd.DataFrame(rows)
+def month_add(dt, months):
+    y = dt.year + (dt.month - 1 + months) // 12
+    m = (dt.month - 1 + months) % 12 + 1
+    return dt.replace(year=y, month=m, day=1)
 
 
-# ------------------------------
-# Generic KPI writer
-# ------------------------------
+# =========================
+# RSI HELPERS
+# =========================
 
-class EntryWriter:
-    def __init__(self, base_filename="data_results"):
-        self.base_filename = base_filename
-        self.file_index = 0
-        self.current_file = self._open_new_file()
-        self.current_entry_count = 0
-
-    def _open_new_file(self):
-        filename = f"{self.base_filename}_{self.file_index}.csv"
-        return open(filename, "w", encoding="utf-8", newline="")
-
-    def write_entry(self, results):
-        try:
-            entry = pd.DataFrame([[
-                results["date"].strftime("%d.%m.%Y %H:%M"),
-                len(results["supply"].loc[results["supply"]["Energy [kWh]"] > 0, "Energy [kWh]"]),
-                len(results["demand"].loc[results["demand"]["Energy [kWh]"] > 0, "Energy [kWh]"]),
-                results["demand"]["Energy [kWh]"].sum(),
-                results["Node_results"]["Energy [kWh]"][model.slack],
-                results["supply"].loc[
-                    results["supply"]["AgentType"].isin(["res", "storage", "charging_station"]),
-                    "Energy [kWh]"
-                ].sum(),
-                results["Node_results"]["Nodal Price [€/kWh]"].min(),
-                results["Node_results"]["Nodal Price [€/kWh]"].max(),
-                results["Node_results"]["Nodal Price [€/kWh]"].mean(),
-                results["Node_results"]["Congestion Price Component [€/kWh]"].min(),
-                results["Node_results"]["Congestion Price Component [€/kWh]"].max(),
-                results["Node_results"]["Congestion Price Component [€/kWh]"].mean(),
-                results["Node_results"]["Loss Price Component [€/kWh]"].min(),
-                results["Node_results"]["Loss Price Component [€/kWh]"].max(),
-                results["Node_results"]["Loss Price Component [€/kWh]"].mean(),
-            ]], columns=[
-                "Date",
-                "Active Agents Supply",
-                "Active Agents Demand",
-                "Total Energy Traded [kWh]",
-                "Energy Exchange External Grid",
-                "Local Energy Supply [kWh]",
-                "Nodal Price min [€/kWh]",
-                "Nodal Price max [€/kWh]",
-                "Nodal Price mean [€/kWh]",
-                "Congestion Price Component min [€/kWh]",
-                "Congestion Price Component max [€/kWh]",
-                "Congestion Price Component mean [€/kWh]",
-                "Loss Price Component min [€/kWh]",
-                "Loss Price Component max [€/kWh]",
-                "Loss Price Component mean [€/kWh]",
-            ])
-
-            dt = results["date"]
-            if dt.day == 1 and dt.hour == 0 and dt.minute == 0 and dt.second == 0:
-                self.current_file.close()
-                self.file_index += 1
-                self.current_file = self._open_new_file()
-                self.current_entry_count = 0
-
-            if self.current_entry_count == 0:
-                self.current_file.write(";".join(entry.columns) + "\n")
-                self.current_entry_count += 1
-
-            self.current_file.write(";".join(map(str, entry.loc[0].tolist())) + "\n")
-        except Exception:
-            logger.error("Error writing KPI entry", exc_info=True)
-
-    def close(self):
-        if self.current_file:
-            self.current_file.close()
-
-
-# ------------------------------
-# RSI helpers + metrics
-# ------------------------------
-
-def _rsi_get_pivotal_demand(results, prefer_fixed=True) -> float:
+def _rsi_get_pivotal_demand(results):
     dmd = results.get("demand")
-    try:
-        if dmd is None or not isinstance(dmd, pd.DataFrame):
-            return 0.0
-        if prefer_fixed and "Fixed [kWh]" in dmd.columns:
-            return float(dmd["Fixed [kWh]"].sum())
-        if "Energy [kWh]" in dmd.columns:
-            return float(dmd["Energy [kWh]"].sum())
-        kwh_cols = [c for c in dmd.columns if "kWh" in c]
-        return float(dmd[kwh_cols].sum().sum()) if kwh_cols else 0.0
-    except Exception:
-        logger.error("RSI demand extraction failed; defaulting to 0.", exc_info=True)
+    if not isinstance(dmd, pd.DataFrame) or dmd.empty:
         return 0.0
 
+    if "Energy [kWh]" in dmd.columns:
+        return float(dmd["Energy [kWh]"].sum())
 
-def _rsi_derive_capacities_by_seller(results, seller_col=None) -> dict:
+    return 0.0
+
+
+def _rsi_derive_capacities_by_seller(results, seller_col="Agent ID"):
     s = results.get("supply")
-    if not isinstance(s, pd.DataFrame):
-        raise TypeError("results['supply'] must be a DataFrame for RSI.")
+    if not isinstance(s, pd.DataFrame) or s.empty:
+        return {}
 
-    if seller_col and seller_col in s.columns:
-        col = seller_col
-    else:
-        candidates = ["Agent ID", "GenCo", "Owner", "AgentID", "Agent", "Name", "ID", "AgentType"]
-        col = next((c for c in candidates if c in s.columns), None)
-        if col is None:
-            s = s.copy()
-            s["__Seller"] = s.index.astype(str)
-            col = "__Seller"
-            logger.warning("RSI: No seller column found; synthesizing '%s'.", col)
+    if seller_col not in s.columns:
+        return {}
 
-    if "Available [kWh]" in s.columns:
-        caps = s.groupby(col)["Available [kWh]"].sum()
-    elif "Pmax [kW]" in s.columns:
-        try:
-            hours = float(getattr(model.timestep, "total_seconds")() / 3600.0)
-        except Exception:
-            logger.error("RSI: model.timestep missing/invalid; assuming 1 hour.", exc_info=True)
-            hours = 1.0
-        caps = s.groupby(col)["Pmax [kW]"].sum() * hours
-    elif "Energy [kWh]" in s.columns:
-        logger.warning("RSI: Using 'Energy [kWh]' as capacity proxy; add 'Available [kWh]' or 'Pmax [kW]' for accuracy.")
-        caps = s.groupby(col)["Energy [kWh]"].sum()
-    else:
-        raise KeyError("RSI: need 'Available [kWh]' or 'Pmax [kW]' or (proxy) 'Energy [kWh]' in results['supply'].")
+    if "Energy [kWh]" not in s.columns:
+        return {}
 
+    # Cleared supply energy used as proxy for seller capacity
+    caps = s.groupby(seller_col)["Energy [kWh]"].sum()
     return {k: float(v) for k, v in caps.items()}
 
 
-def _rsi_per_seller(capacities: dict, demand_kWh: float):
+def _rsi_per_seller(capacities, demand_kWh):
     total_cap = float(sum(capacities.values()))
     rows = []
+
     for seller, cap in capacities.items():
         if demand_kWh > 0:
             rsi = (total_cap - float(cap)) / demand_kWh
         else:
             rsi = float("inf")
-        rows.append({"Seller": seller, "RSI": rsi, "Pivotal(<1)": rsi < 1.0})
+
+        rows.append({
+            "Seller": seller,
+            "RSI": rsi,
+            "Pivotal(<1)": rsi < 1.0
+        })
+
     rows.sort(key=lambda r: r["RSI"])
     return rows
 
 
-def _rsi_for_subset(capacities: dict, demand_kWh: float, subset: list):
+def _rsi_for_subset(capacities, demand_kWh, subset):
     if demand_kWh <= 0:
         return float("inf")
+
     total_cap = float(sum(capacities.values()))
-    cap_S = float(sum(capacities.get(s, 0.0) for s in subset)) if subset else 0.0
-    return (total_cap - cap_S) / demand_kWh
+    cap_subset = float(sum(capacities.get(s, 0.0) for s in subset)) if subset else 0.0
+    return (total_cap - cap_subset) / demand_kWh
 
 
-def _compute_rsi_metrics(results):
-    dt = results["date"]
-    demand = _rsi_get_pivotal_demand(results, prefer_fixed=True)
+def _compute_rsi_metrics(results, current_date):
+    demand = _rsi_get_pivotal_demand(results)
     capacities = _rsi_derive_capacities_by_seller(results, seller_col="Agent ID")
     per_seller = _rsi_per_seller(capacities, demand)
 
-    rsi_min = per_seller[0]["RSI"] if per_seller else float("inf")
+    if not capacities or not per_seller:
+        return {
+            "Date": current_date,
+            "RSI min (all sellers)": float("nan"),
+            "RSI (largest seller)": float("nan"),
+            "RSI (top-2 sellers)": float("nan"),
+            "Pivotal sellers count": 0,
+            "Largest seller Agent ID": "",
+            "Largest seller Agent Type": "",
+            "Top-2 Agent IDs (by capacity)": "",
+            "Top-2 Agent Types (by capacity)": "",
+            "_top2_ids_list": [],
+            "_top2_types_list": []
+        }
+
     by_cap = sorted(capacities.items(), key=lambda kv: kv[1], reverse=True)
     largest = [by_cap[0][0]] if by_cap else []
     top2 = [g for g, _ in by_cap[:2]]
 
-    rsi_big1 = _rsi_for_subset(capacities, demand, largest) if largest else float("inf")
-    rsi_top2 = _rsi_for_subset(capacities, demand, top2) if len(top2) == 2 else float("inf")
-    pivotal_count = sum(1 for r in per_seller if r["RSI"] < 1.0)
-
     atype_map = {}
     sup = results.get("supply")
-    if isinstance(sup, pd.DataFrame) and "AgentType" in sup.columns and "Agent ID" in sup.columns:
+    if isinstance(sup, pd.DataFrame) and "Agent Type" in sup.columns and "Agent ID" in sup.columns:
+        tmp = sup[["Agent ID", "Agent Type"]].dropna().drop_duplicates(subset=["Agent ID"])
+        atype_map = dict(zip(tmp["Agent ID"].astype(str), tmp["Agent Type"]))
+    elif isinstance(sup, pd.DataFrame) and "AgentType" in sup.columns and "Agent ID" in sup.columns:
         tmp = sup[["Agent ID", "AgentType"]].dropna().drop_duplicates(subset=["Agent ID"])
         atype_map = dict(zip(tmp["Agent ID"].astype(str), tmp["AgentType"]))
-    else:
-        ag = results.get("agents")
-        if isinstance(ag, pd.DataFrame) and "Agent Type" in ag.columns and "Agent ID" in ag.columns:
-            tmp = ag[["Agent ID", "Agent Type"]].dropna().drop_duplicates(subset=["Agent ID"])
-            atype_map = dict(zip(tmp["Agent ID"].astype(str), tmp["Agent Type"]))
 
     largest_id = str(largest[0]) if largest else ""
     top2_ids_list = [str(x) for x in top2]
@@ -300,11 +141,11 @@ def _compute_rsi_metrics(results):
     top2_types_list = [atype_map.get(x, "") for x in top2_ids_list]
 
     return {
-        "Date": dt,
-        "RSI min (all sellers)": rsi_min,
-        "RSI (largest seller)": rsi_big1,
-        "RSI (top-2 sellers)": rsi_top2,
-        "Pivotal sellers count": pivotal_count,
+        "Date": current_date,
+        "RSI min (all sellers)": per_seller[0]["RSI"],
+        "RSI (largest seller)": _rsi_for_subset(capacities, demand, largest),
+        "RSI (top-2 sellers)": _rsi_for_subset(capacities, demand, top2) if len(top2) == 2 else float("nan"),
+        "Pivotal sellers count": sum(1 for r in per_seller if r["RSI"] < 1.0),
         "Largest seller Agent ID": largest_id,
         "Largest seller Agent Type": largest_type,
         "Top-2 Agent IDs (by capacity)": ",".join(top2_ids_list),
@@ -314,120 +155,154 @@ def _compute_rsi_metrics(results):
     }
 
 
+# =========================
+# RSI MONTHLY / YEARLY AGGREGATOR
+# =========================
+
 class RSIMonthlyAggregator:
     def __init__(self):
-        self.m = {}
-        self.y = {}
+        self.month_data = {}
+        self.year_data = {}
 
-    def add(self, metrics: dict):
-        from math import isfinite
+    def add(self, metrics):
         dt = metrics["Date"]
-        Y, M = dt.year, dt.month
-        key = (Y, M)
+        y, m = dt.year, dt.month
+        mkey = (y, m)
 
-        rec = self.m.setdefault(key, {
-            "sum_min": 0.0, "sum_big1": 0.0, "sum_top2": 0.0, "sum_piv": 0.0,
-            "n": 0,
-            "largest_id": Counter(), "largest_type": Counter(),
-            "top2_id": Counter(), "top2_type": Counter(),
-            "month_name": dt.strftime("%b")
-        })
-        for k, src in [("sum_min", "RSI min (all sellers)"),
-                       ("sum_big1", "RSI (largest seller)"),
-                       ("sum_top2", "RSI (top-2 sellers)"),
-                       ("sum_piv", "Pivotal sellers count")]:
-            v = float(metrics[src])
-            rec[k] += (v if isfinite(v) else 0.0)
-        rec["n"] += 1
+        if mkey not in self.month_data:
+            self.month_data[mkey] = {
+                "sum_min": 0.0,
+                "sum_big1": 0.0,
+                "sum_top2": 0.0,
+                "sum_piv": 0.0,
+                "count": 0,
+                "largest_ids": Counter(),
+                "largest_types": Counter(),
+                "top2_ids": Counter(),
+                "top2_types": Counter(),
+                "month_name": dt.strftime("%b")
+            }
+
+        rec = self.month_data[mkey]
+
+        if pd.notna(metrics["RSI min (all sellers)"]):
+            rec["sum_min"] += metrics["RSI min (all sellers)"]
+        if pd.notna(metrics["RSI (largest seller)"]):
+            rec["sum_big1"] += metrics["RSI (largest seller)"]
+        if pd.notna(metrics["RSI (top-2 sellers)"]):
+            rec["sum_top2"] += metrics["RSI (top-2 sellers)"]
+
+        rec["sum_piv"] += metrics["Pivotal sellers count"]
+        rec["count"] += 1
+
         if metrics["Largest seller Agent ID"]:
-            rec["largest_id"][metrics["Largest seller Agent ID"]] += 1
+            rec["largest_ids"][metrics["Largest seller Agent ID"]] += 1
         if metrics["Largest seller Agent Type"]:
-            rec["largest_type"][metrics["Largest seller Agent Type"]] += 1
+            rec["largest_types"][metrics["Largest seller Agent Type"]] += 1
+
         for x in metrics["_top2_ids_list"]:
             if x:
-                rec["top2_id"][x] += 1
+                rec["top2_ids"][x] += 1
         for x in metrics["_top2_types_list"]:
             if x:
-                rec["top2_type"][x] += 1
+                rec["top2_types"][x] += 1
 
-        yrec = self.y.setdefault(Y, {
-            "sum_min": 0.0, "sum_big1": 0.0, "sum_top2": 0.0, "sum_piv": 0.0,
-            "n": 0,
-            "largest_id": Counter(), "largest_type": Counter(),
-            "top2_id": Counter(), "top2_type": Counter()
-        })
-        for k, src in [("sum_min", "RSI min (all sellers)"),
-                       ("sum_big1", "RSI (largest seller)"),
-                       ("sum_top2", "RSI (top-2 sellers)"),
-                       ("sum_piv", "Pivotal sellers count")]:
-            v = float(metrics[src])
-            yrec[k] += (v if isfinite(v) else 0.0)
-        yrec["n"] += 1
+        if y not in self.year_data:
+            self.year_data[y] = {
+                "sum_min": 0.0,
+                "sum_big1": 0.0,
+                "sum_top2": 0.0,
+                "sum_piv": 0.0,
+                "count": 0,
+                "largest_ids": Counter(),
+                "largest_types": Counter(),
+                "top2_ids": Counter(),
+                "top2_types": Counter()
+            }
+
+        yrec = self.year_data[y]
+
+        if pd.notna(metrics["RSI min (all sellers)"]):
+            yrec["sum_min"] += metrics["RSI min (all sellers)"]
+        if pd.notna(metrics["RSI (largest seller)"]):
+            yrec["sum_big1"] += metrics["RSI (largest seller)"]
+        if pd.notna(metrics["RSI (top-2 sellers)"]):
+            yrec["sum_top2"] += metrics["RSI (top-2 sellers)"]
+
+        yrec["sum_piv"] += metrics["Pivotal sellers count"]
+        yrec["count"] += 1
+
         if metrics["Largest seller Agent ID"]:
-            yrec["largest_id"][metrics["Largest seller Agent ID"]] += 1
+            yrec["largest_ids"][metrics["Largest seller Agent ID"]] += 1
         if metrics["Largest seller Agent Type"]:
-            yrec["largest_type"][metrics["Largest seller Agent Type"]] += 1
+            yrec["largest_types"][metrics["Largest seller Agent Type"]] += 1
+
         for x in metrics["_top2_ids_list"]:
             if x:
-                yrec["top2_id"][x] += 1
+                yrec["top2_ids"][x] += 1
         for x in metrics["_top2_types_list"]:
             if x:
-                yrec["top2_type"][x] += 1
+                yrec["top2_types"][x] += 1
 
-    def finish(self, fail_month_df: pd.DataFrame, fail_year_df: pd.DataFrame):
-        m_rows = []
-        for (Y, M), rec in sorted(self.m.items()):
-            n = max(1, rec["n"])
-            top2_ids = ",".join([k for k, _ in rec["top2_id"].most_common(2)])
-            top2_types = ",".join([k for k, _ in rec["top2_type"].most_common(2)])
-            m_rows.append({
-                "Year": Y, "Month": M, "MonthName": rec["month_name"],
+    def write_outputs(self, output_dir, combined_identifier):
+        month_rows = []
+        for (y, m), rec in sorted(self.month_data.items()):
+            n = max(rec["count"], 1)
+            month_rows.append({
+                "Year": y,
+                "Month": m,
+                "MonthName": rec["month_name"],
                 "RSI min (all sellers)": rec["sum_min"] / n,
                 "RSI (largest seller)": rec["sum_big1"] / n,
                 "RSI (top-2 sellers)": rec["sum_top2"] / n,
                 "Pivotal sellers count": rec["sum_piv"] / n,
-                "Largest seller Agent ID": (rec["largest_id"].most_common(1)[0][0] if rec["largest_id"] else ""),
-                "Largest seller Agent Type": (rec["largest_type"].most_common(1)[0][0] if rec["largest_type"] else ""),
-                "Top-2 Agent IDs (by capacity)": top2_ids,
-                "Top-2 Agent Types (by capacity)": top2_types,
+                "Largest seller Agent ID": rec["largest_ids"].most_common(1)[0][0] if rec["largest_ids"] else "",
+                "Largest seller Agent Type": rec["largest_types"].most_common(1)[0][0] if rec["largest_types"] else "",
+                "Top-2 Agent IDs (by capacity)": ",".join([k for k, _ in rec["top2_ids"].most_common(2)]),
+                "Top-2 Agent Types (by capacity)": ",".join([k for k, _ in rec["top2_types"].most_common(2)])
             })
-        dfm = pd.DataFrame(m_rows).sort_values(["Year", "Month"])
-        dfm = dfm.merge(fail_month_df, on=["Year", "Month"], how="left")
-        dfm.to_csv("rsi_monthly_by_year.csv", sep=";", index=False)
 
-        y_rows = []
-        for Y, rec in sorted(self.y.items()):
-            n = max(1, rec["n"])
-            top2_ids = ",".join([k for k, _ in rec["top2_id"].most_common(2)])
-            top2_types = ",".join([k for k, _ in rec["top2_type"].most_common(2)])
-            y_rows.append({
-                "Year": Y,
+        year_rows = []
+        for y, rec in sorted(self.year_data.items()):
+            n = max(rec["count"], 1)
+            year_rows.append({
+                "Year": y,
                 "RSI min (all sellers)": rec["sum_min"] / n,
                 "RSI (largest seller)": rec["sum_big1"] / n,
                 "RSI (top-2 sellers)": rec["sum_top2"] / n,
                 "Pivotal sellers count": rec["sum_piv"] / n,
-                "Largest seller Agent ID": (rec["largest_id"].most_common(1)[0][0] if rec["largest_id"] else ""),
-                "Largest seller Agent Type": (rec["largest_type"].most_common(1)[0][0] if rec["largest_type"] else ""),
-                "Top-2 Agent IDs (by capacity)": top2_ids,
-                "Top-2 Agent Types (by capacity)": top2_types,
+                "Largest seller Agent ID": rec["largest_ids"].most_common(1)[0][0] if rec["largest_ids"] else "",
+                "Largest seller Agent Type": rec["largest_types"].most_common(1)[0][0] if rec["largest_types"] else "",
+                "Top-2 Agent IDs (by capacity)": ",".join([k for k, _ in rec["top2_ids"].most_common(2)]),
+                "Top-2 Agent Types (by capacity)": ",".join([k for k, _ in rec["top2_types"].most_common(2)])
             })
-        dfy = pd.DataFrame(y_rows)
-        dfy = dfy.merge(fail_year_df, on=["Year"], how="left")
-        dfy.to_csv("rsi_yearly_avg.csv", sep=";", index=False)
+
+        pd.DataFrame(month_rows).to_csv(
+            os.path.join(output_dir, f"rsi_monthly_by_year_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
+
+        pd.DataFrame(year_rows).to_csv(
+            os.path.join(output_dir, f"rsi_yearly_avg_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
 
 
-# ------------------------------
-# HHI metrics + aggregation
-# ------------------------------
+# =========================
+# HHI HELPERS
+# =========================
 
-def _compute_hhi_metrics(results):
-    dt = results["date"]
+def _compute_hhi_metrics(results, current_date):
+    dt = current_date
 
     ag = results.get("agents")
     if isinstance(ag, pd.DataFrame) and "Agent ID" in ag.columns and "Energy sold [kWh]" in ag.columns:
-        df = ag[["Agent ID", "Agent Type", "Energy sold [kWh]"]].copy()
+        type_col = "Agent Type" if "Agent Type" in ag.columns else None
+        cols = ["Agent ID", "Energy sold [kWh]"] + ([type_col] if type_col else [])
+        df = ag[cols].copy()
         qty_col = "Energy sold [kWh]"
-        type_col = "Agent Type"
     else:
         s = results.get("supply")
         if not (isinstance(s, pd.DataFrame) and "Agent ID" in s.columns and "Energy [kWh]" in s.columns):
@@ -443,11 +318,19 @@ def _compute_hhi_metrics(results):
                 "Top-2 Agent IDs (HHI)": "",
                 "Top-2 Agent Types (HHI)": "",
             }
-        df = s[["Agent ID", "AgentType", "Energy [kWh]"]].copy()
-        qty_col = "Energy [kWh]"
-        type_col = "AgentType"
 
-    df[qty_col] = df[qty_col].fillna(0.0)
+        if "AgentType" in s.columns:
+            type_col = "AgentType"
+        elif "Agent Type" in s.columns:
+            type_col = "Agent Type"
+        else:
+            type_col = None
+
+        cols = ["Agent ID", "Energy [kWh]"] + ([type_col] if type_col else [])
+        df = s[cols].copy()
+        qty_col = "Energy [kWh]"
+
+    df[qty_col] = pd.to_numeric(df[qty_col], errors="coerce").fillna(0.0)
     df = df[df[qty_col] > 0.0].copy()
 
     total_q = float(df[qty_col].sum())
@@ -478,9 +361,9 @@ def _compute_hhi_metrics(results):
     cr2 = float(df["share"].iloc[:2].sum()) if active_sellers >= 2 else cr1
 
     largest_id = str(df["Agent ID"].iloc[0]) if active_sellers >= 1 else ""
-    largest_type = str(df[type_col].iloc[0]) if active_sellers >= 1 else ""
+    largest_type = str(df[type_col].iloc[0]) if (active_sellers >= 1 and type_col) else ""
     top2_ids_list = [str(x) for x in df["Agent ID"].iloc[:2].tolist()]
-    top2_types_list = [str(x) for x in df[type_col].iloc[:2].tolist()]
+    top2_types_list = [str(x) for x in df[type_col].iloc[:2].tolist()] if type_col else []
 
     return {
         "Date": dt,
@@ -498,121 +381,144 @@ def _compute_hhi_metrics(results):
 
 class HHIMonthlyAggregator:
     def __init__(self):
-        self.m = {}
-        self.y = {}
+        self.month_data = {}
+        self.year_data = {}
 
-    def add(self, metrics: dict):
-        from math import isfinite
+    def add(self, metrics):
         dt = metrics["Date"]
-        Y, M = dt.year, dt.month
-        key = (Y, M)
+        y, m = dt.year, dt.month
+        mkey = (y, m)
 
-        rec = self.m.setdefault(key, {
-            "sum_hhi": 0.0, "sum_hhi10000": 0.0,
-            "sum_cr1": 0.0, "sum_cr2": 0.0,
-            "sum_active": 0.0, "n": 0,
-            "month_name": dt.strftime("%b"),
-            "largest_id": Counter(), "largest_type": Counter(),
-            "top2_id": Counter(), "top2_type": Counter(),
-        })
+        if mkey not in self.month_data:
+            self.month_data[mkey] = {
+                "sum_hhi": 0.0,
+                "sum_hhi10000": 0.0,
+                "sum_cr1": 0.0,
+                "sum_cr2": 0.0,
+                "sum_active": 0.0,
+                "count": 0,
+                "largest_ids": Counter(),
+                "largest_types": Counter(),
+                "top2_ids": Counter(),
+                "top2_types": Counter(),
+                "month_name": dt.strftime("%b")
+            }
 
-        for k, src in [
-            ("sum_hhi", "HHI (0-1)"),
-            ("sum_hhi10000", "HHI (0-10000)"),
-            ("sum_cr1", "CR1 (largest share)"),
-            ("sum_cr2", "CR2 (top-2 share)"),
-            ("sum_active", "Active sellers count (HHI)"),
+        rec = self.month_data[mkey]
+
+        for src, key in [
+            ("HHI (0-1)", "sum_hhi"),
+            ("HHI (0-10000)", "sum_hhi10000"),
+            ("CR1 (largest share)", "sum_cr1"),
+            ("CR2 (top-2 share)", "sum_cr2"),
+            ("Active sellers count (HHI)", "sum_active"),
         ]:
-            v = float(metrics.get(src, float("nan")))
-            rec[k] += (v if isfinite(v) else 0.0)
-        rec["n"] += 1
+            if pd.notna(metrics[src]):
+                rec[key] += metrics[src]
 
-        lid = str(metrics.get("Largest seller Agent ID (HHI)", "")).strip()
-        ltype = str(metrics.get("Largest seller Agent Type (HHI)", "")).strip()
-        if lid:
-            rec["largest_id"][lid] += 1
-        if ltype:
-            rec["largest_type"][ltype] += 1
+        rec["count"] += 1
 
-        ids = [x.strip() for x in str(metrics.get("Top-2 Agent IDs (HHI)", "")).split(",") if x.strip()]
-        tys = [x.strip() for x in str(metrics.get("Top-2 Agent Types (HHI)", "")).split(",") if x.strip()]
-        for x in ids:
-            rec["top2_id"][x] += 1
-        for x in tys:
-            rec["top2_type"][x] += 1
+        if metrics["Largest seller Agent ID (HHI)"]:
+            rec["largest_ids"][metrics["Largest seller Agent ID (HHI)"]] += 1
+        if metrics["Largest seller Agent Type (HHI)"]:
+            rec["largest_types"][metrics["Largest seller Agent Type (HHI)"]] += 1
 
-        yrec = self.y.setdefault(Y, {
-            "sum_hhi": 0.0, "sum_hhi10000": 0.0,
-            "sum_cr1": 0.0, "sum_cr2": 0.0,
-            "sum_active": 0.0, "n": 0,
-            "largest_id": Counter(), "largest_type": Counter(),
-            "top2_id": Counter(), "top2_type": Counter(),
-        })
-        for k, src in [
-            ("sum_hhi", "HHI (0-1)"),
-            ("sum_hhi10000", "HHI (0-10000)"),
-            ("sum_cr1", "CR1 (largest share)"),
-            ("sum_cr2", "CR2 (top-2 share)"),
-            ("sum_active", "Active sellers count (HHI)"),
+        for x in [i.strip() for i in metrics["Top-2 Agent IDs (HHI)"].split(",") if i.strip()]:
+            rec["top2_ids"][x] += 1
+        for x in [i.strip() for i in metrics["Top-2 Agent Types (HHI)"].split(",") if i.strip()]:
+            rec["top2_types"][x] += 1
+
+        if y not in self.year_data:
+            self.year_data[y] = {
+                "sum_hhi": 0.0,
+                "sum_hhi10000": 0.0,
+                "sum_cr1": 0.0,
+                "sum_cr2": 0.0,
+                "sum_active": 0.0,
+                "count": 0,
+                "largest_ids": Counter(),
+                "largest_types": Counter(),
+                "top2_ids": Counter(),
+                "top2_types": Counter()
+            }
+
+        yrec = self.year_data[y]
+
+        for src, key in [
+            ("HHI (0-1)", "sum_hhi"),
+            ("HHI (0-10000)", "sum_hhi10000"),
+            ("CR1 (largest share)", "sum_cr1"),
+            ("CR2 (top-2 share)", "sum_cr2"),
+            ("Active sellers count (HHI)", "sum_active"),
         ]:
-            v = float(metrics.get(src, float("nan")))
-            yrec[k] += (v if isfinite(v) else 0.0)
-        yrec["n"] += 1
+            if pd.notna(metrics[src]):
+                yrec[key] += metrics[src]
 
-        if lid:
-            yrec["largest_id"][lid] += 1
-        if ltype:
-            yrec["largest_type"][ltype] += 1
-        for x in ids:
-            yrec["top2_id"][x] += 1
-        for x in tys:
-            yrec["top2_type"][x] += 1
+        yrec["count"] += 1
 
-    def finish(self, fail_month_df: pd.DataFrame, fail_year_df: pd.DataFrame):
-        m_rows = []
-        for (Y, M), rec in sorted(self.m.items()):
-            n = max(1, rec["n"])
-            m_rows.append({
-                "Year": Y, "Month": M, "MonthName": rec["month_name"],
+        if metrics["Largest seller Agent ID (HHI)"]:
+            yrec["largest_ids"][metrics["Largest seller Agent ID (HHI)"]] += 1
+        if metrics["Largest seller Agent Type (HHI)"]:
+            yrec["largest_types"][metrics["Largest seller Agent Type (HHI)"]] += 1
+
+        for x in [i.strip() for i in metrics["Top-2 Agent IDs (HHI)"].split(",") if i.strip()]:
+            yrec["top2_ids"][x] += 1
+        for x in [i.strip() for i in metrics["Top-2 Agent Types (HHI)"].split(",") if i.strip()]:
+            yrec["top2_types"][x] += 1
+
+    def write_outputs(self, output_dir, combined_identifier):
+        month_rows = []
+        for (y, m), rec in sorted(self.month_data.items()):
+            n = max(rec["count"], 1)
+            month_rows.append({
+                "Year": y,
+                "Month": m,
+                "MonthName": rec["month_name"],
                 "HHI (0-1)": rec["sum_hhi"] / n,
                 "HHI (0-10000)": rec["sum_hhi10000"] / n,
                 "CR1 (largest share)": rec["sum_cr1"] / n,
                 "CR2 (top-2 share)": rec["sum_cr2"] / n,
                 "Active sellers count (HHI)": rec["sum_active"] / n,
-                "Largest seller Agent ID (mode)": (rec["largest_id"].most_common(1)[0][0] if rec["largest_id"] else ""),
-                "Largest seller Agent Type (mode)": (rec["largest_type"].most_common(1)[0][0] if rec["largest_type"] else ""),
-                "Top-2 Agent IDs (mode)": ",".join([k for k, _ in rec["top2_id"].most_common(2)]),
-                "Top-2 Agent Types (mode)": ",".join([k for k, _ in rec["top2_type"].most_common(2)]),
+                "Largest seller Agent ID (mode)": rec["largest_ids"].most_common(1)[0][0] if rec["largest_ids"] else "",
+                "Largest seller Agent Type (mode)": rec["largest_types"].most_common(1)[0][0] if rec["largest_types"] else "",
+                "Top-2 Agent IDs (mode)": ",".join([k for k, _ in rec["top2_ids"].most_common(2)]),
+                "Top-2 Agent Types (mode)": ",".join([k for k, _ in rec["top2_types"].most_common(2)])
             })
-        dfm = pd.DataFrame(m_rows).sort_values(["Year", "Month"])
-        dfm = dfm.merge(fail_month_df, on=["Year", "Month"], how="left")
-        dfm.to_csv("hhi_monthly_by_year.csv", sep=";", index=False)
 
-        y_rows = []
-        for Y, rec in sorted(self.y.items()):
-            n = max(1, rec["n"])
-            y_rows.append({
-                "Year": Y,
+        year_rows = []
+        for y, rec in sorted(self.year_data.items()):
+            n = max(rec["count"], 1)
+            year_rows.append({
+                "Year": y,
                 "HHI (0-1)": rec["sum_hhi"] / n,
                 "HHI (0-10000)": rec["sum_hhi10000"] / n,
                 "CR1 (largest share)": rec["sum_cr1"] / n,
                 "CR2 (top-2 share)": rec["sum_cr2"] / n,
                 "Active sellers count (HHI)": rec["sum_active"] / n,
-                "Largest seller Agent ID (mode)": (rec["largest_id"].most_common(1)[0][0] if rec["largest_id"] else ""),
-                "Largest seller Agent Type (mode)": (rec["largest_type"].most_common(1)[0][0] if rec["largest_type"] else ""),
-                "Top-2 Agent IDs (mode)": ",".join([k for k, _ in rec["top2_id"].most_common(2)]),
-                "Top-2 Agent Types (mode)": ",".join([k for k, _ in rec["top2_type"].most_common(2)]),
+                "Largest seller Agent ID (mode)": rec["largest_ids"].most_common(1)[0][0] if rec["largest_ids"] else "",
+                "Largest seller Agent Type (mode)": rec["largest_types"].most_common(1)[0][0] if rec["largest_types"] else "",
+                "Top-2 Agent IDs (mode)": ",".join([k for k, _ in rec["top2_ids"].most_common(2)]),
+                "Top-2 Agent Types (mode)": ",".join([k for k, _ in rec["top2_types"].most_common(2)])
             })
-        dfy = pd.DataFrame(y_rows)
-        dfy = dfy.merge(fail_year_df, on=["Year"], how="left")
-        dfy.to_csv("hhi_yearly_avg.csv", sep=";", index=False)
+
+        pd.DataFrame(month_rows).to_csv(
+            os.path.join(output_dir, f"hhi_monthly_by_year_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
+
+        pd.DataFrame(year_rows).to_csv(
+            os.path.join(output_dir, f"hhi_yearly_avg_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
 
 
-# ------------------------------
-# Lerner Index helpers + aggregation
-# ------------------------------
+# =========================
+# LI HELPERS
+# =========================
 
-def _li_per_seller(results):
+def _li_per_seller(results, market_price):
     agents = results.get("agents")
     if not isinstance(agents, pd.DataFrame):
         raise TypeError("results['agents'] must be a DataFrame for Lerner index.")
@@ -621,15 +527,28 @@ def _li_per_seller(results):
 
     if "Energy sold [kWh]" not in df.columns:
         raise KeyError("agents DataFrame missing 'Energy sold [kWh]'")
-    df = df[df["Energy sold [kWh]"] > 0]
 
-    price_col = "Nodal Price [€/kWh]"
-    mc_col = "Bid price [€/kWh]"
-    missing = [c for c in (price_col, mc_col) if c not in df.columns]
-    if missing:
-        raise KeyError(f"agents DataFrame missing columns needed for Lerner index: {missing}")
+    df = df[df["Energy sold [kWh]"] > 0].copy()
 
-    df["LMP [€/kWh]"] = pd.to_numeric(df[price_col], errors="coerce")
+    if df.empty:
+        type_col = "Agent Type" if "Agent Type" in df.columns else ("AgentType" if "AgentType" in df.columns else None)
+        cols = ["Agent ID", "Energy sold [kWh]", "LMP [€/kWh]", "MC [€/kWh]", "LI"]
+        if type_col:
+            cols.insert(1, type_col)
+        if "Node" in df.columns:
+            cols.insert(2 if type_col else 1, "Node")
+        out = pd.DataFrame(columns=cols)
+        if type_col and type_col != "Agent Type":
+            out = out.rename(columns={type_col: "Agent Type"})
+        elif not type_col and "Agent Type" not in out.columns:
+            out["Agent Type"] = pd.Series(dtype="object")
+        return out
+
+    mc_col = "ask price [€/kWh]"
+    if mc_col not in df.columns:
+        raise KeyError(f"agents DataFrame missing column needed for Lerner index: '{mc_col}'")
+
+    df["LMP [€/kWh]"] = pd.to_numeric(market_price, errors="coerce")
     df["MC [€/kWh]"] = pd.to_numeric(df[mc_col], errors="coerce")
 
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -639,17 +558,28 @@ def _li_per_seller(results):
             np.nan,
         )
 
-    cols = ["Agent ID", "Agent Type", "Energy sold [kWh]", "LMP [€/kWh]", "MC [€/kWh]", "LI"]
+    type_col = "Agent Type" if "Agent Type" in df.columns else ("AgentType" if "AgentType" in df.columns else None)
+
+    cols = ["Agent ID", "Energy sold [kWh]", "LMP [€/kWh]", "MC [€/kWh]", "LI"]
+    if type_col:
+        cols.insert(1, type_col)
     if "Node" in df.columns:
-        cols.insert(2, "Node")
-    return df[cols]
+        cols.insert(2 if type_col else 1, "Node")
+
+    out = df[cols].copy()
+    if type_col and type_col != "Agent Type":
+        out = out.rename(columns={type_col: "Agent Type"})
+    elif not type_col:
+        out["Agent Type"] = ""
+
+    return out
 
 
-def _compute_li_metrics(results):
-    dt = results["date"]
+def _compute_li_metrics(results, current_date, market_price):
+    dt = current_date
 
     try:
-        per_seller = _li_per_seller(results)
+        per_seller = _li_per_seller(results, market_price)
     except Exception:
         logger.error("Failed to compute per-seller Lerner index.", exc_info=True)
         return {
@@ -727,86 +657,105 @@ def _compute_li_metrics(results):
 
 class LIMonthlyAggregator:
     def __init__(self):
-        self.m = {}
-        self.y = {}
+        self.month_data = {}
+        self.year_data = {}
 
-    def add(self, metrics: dict):
-        from math import isfinite
-
+    def add(self, metrics):
         dt = metrics["Date"]
-        Y, M = dt.year, dt.month
-        key = (Y, M)
+        y, m = dt.year, dt.month
+        mkey = (y, m)
 
-        rec = self.m.setdefault(key, {
-            "sum_li_ewa": 0.0, "sum_li_avg": 0.0, "sum_li_max": 0.0, "sum_li_min": 0.0,
-            "sum_pos": 0.0, "sum_pos10": 0.0, "sum_count": 0.0,
-            "n": 0,
-            "month_name": dt.strftime("%b"),
-            "max_id": Counter(), "max_type": Counter(),
-            "min_id": Counter(), "min_type": Counter(),
-        })
+        if mkey not in self.month_data:
+            self.month_data[mkey] = {
+                "sum_li_ewa": 0.0,
+                "sum_li_avg": 0.0,
+                "sum_li_max": 0.0,
+                "sum_li_min": 0.0,
+                "sum_pos": 0.0,
+                "sum_pos10": 0.0,
+                "sum_count": 0.0,
+                "count": 0,
+                "month_name": dt.strftime("%b"),
+                "max_ids": Counter(),
+                "max_types": Counter(),
+                "min_ids": Counter(),
+                "min_types": Counter(),
+            }
 
-        for k, src in [
-            ("sum_li_ewa", "LI energy-weighted avg"),
-            ("sum_li_avg", "LI simple avg"),
-            ("sum_li_max", "LI max"),
-            ("sum_li_min", "LI min"),
-            ("sum_pos", "Sellers with LI>0"),
-            ("sum_pos10", "Sellers with LI>0.1"),
-            ("sum_count", "Seller count (Energy>0)"),
+        rec = self.month_data[mkey]
+
+        for src, key in [
+            ("LI energy-weighted avg", "sum_li_ewa"),
+            ("LI simple avg", "sum_li_avg"),
+            ("LI max", "sum_li_max"),
+            ("LI min", "sum_li_min"),
+            ("Sellers with LI>0", "sum_pos"),
+            ("Sellers with LI>0.1", "sum_pos10"),
+            ("Seller count (Energy>0)", "sum_count"),
         ]:
-            v = float(metrics.get(src, float("nan")))
-            rec[k] += (v if isfinite(v) else 0.0)
-        rec["n"] += 1
+            if pd.notna(metrics[src]):
+                rec[key] += metrics[src]
 
-        max_id = str(metrics.get("Max LI Agent ID", "")).strip()
-        max_type = str(metrics.get("Max LI Agent Type", "")).strip()
-        min_id = str(metrics.get("Min LI Agent ID", "")).strip()
-        min_type = str(metrics.get("Min LI Agent Type", "")).strip()
-        if max_id:
-            rec["max_id"][max_id] += 1
-        if max_type:
-            rec["max_type"][max_type] += 1
-        if min_id:
-            rec["min_id"][min_id] += 1
-        if min_type:
-            rec["min_type"][min_type] += 1
+        rec["count"] += 1
 
-        yrec = self.y.setdefault(Y, {
-            "sum_li_ewa": 0.0, "sum_li_avg": 0.0, "sum_li_max": 0.0, "sum_li_min": 0.0,
-            "sum_pos": 0.0, "sum_pos10": 0.0, "sum_count": 0.0,
-            "n": 0,
-            "max_id": Counter(), "max_type": Counter(),
-            "min_id": Counter(), "min_type": Counter(),
-        })
-        for k, src in [
-            ("sum_li_ewa", "LI energy-weighted avg"),
-            ("sum_li_avg", "LI simple avg"),
-            ("sum_li_max", "LI max"),
-            ("sum_li_min", "LI min"),
-            ("sum_pos", "Sellers with LI>0"),
-            ("sum_pos10", "Sellers with LI>0.1"),
-            ("sum_count", "Seller count (Energy>0)"),
+        if str(metrics["Max LI Agent ID"]).strip():
+            rec["max_ids"][str(metrics["Max LI Agent ID"]).strip()] += 1
+        if str(metrics["Max LI Agent Type"]).strip():
+            rec["max_types"][str(metrics["Max LI Agent Type"]).strip()] += 1
+        if str(metrics["Min LI Agent ID"]).strip():
+            rec["min_ids"][str(metrics["Min LI Agent ID"]).strip()] += 1
+        if str(metrics["Min LI Agent Type"]).strip():
+            rec["min_types"][str(metrics["Min LI Agent Type"]).strip()] += 1
+
+        if y not in self.year_data:
+            self.year_data[y] = {
+                "sum_li_ewa": 0.0,
+                "sum_li_avg": 0.0,
+                "sum_li_max": 0.0,
+                "sum_li_min": 0.0,
+                "sum_pos": 0.0,
+                "sum_pos10": 0.0,
+                "sum_count": 0.0,
+                "count": 0,
+                "max_ids": Counter(),
+                "max_types": Counter(),
+                "min_ids": Counter(),
+                "min_types": Counter(),
+            }
+
+        yrec = self.year_data[y]
+
+        for src, key in [
+            ("LI energy-weighted avg", "sum_li_ewa"),
+            ("LI simple avg", "sum_li_avg"),
+            ("LI max", "sum_li_max"),
+            ("LI min", "sum_li_min"),
+            ("Sellers with LI>0", "sum_pos"),
+            ("Sellers with LI>0.1", "sum_pos10"),
+            ("Seller count (Energy>0)", "sum_count"),
         ]:
-            v = float(metrics.get(src, float("nan")))
-            yrec[k] += (v if isfinite(v) else 0.0)
-        yrec["n"] += 1
+            if pd.notna(metrics[src]):
+                yrec[key] += metrics[src]
 
-        if max_id:
-            yrec["max_id"][max_id] += 1
-        if max_type:
-            yrec["max_type"][max_type] += 1
-        if min_id:
-            yrec["min_id"][min_id] += 1
-        if min_type:
-            yrec["min_type"][min_type] += 1
+        yrec["count"] += 1
 
-    def finish(self, fail_month_df: pd.DataFrame, fail_year_df: pd.DataFrame):
-        m_rows = []
-        for (Y, M), rec in sorted(self.m.items()):
-            n = max(1, rec["n"])
-            m_rows.append({
-                "Year": Y, "Month": M, "MonthName": rec["month_name"],
+        if str(metrics["Max LI Agent ID"]).strip():
+            yrec["max_ids"][str(metrics["Max LI Agent ID"]).strip()] += 1
+        if str(metrics["Max LI Agent Type"]).strip():
+            yrec["max_types"][str(metrics["Max LI Agent Type"]).strip()] += 1
+        if str(metrics["Min LI Agent ID"]).strip():
+            yrec["min_ids"][str(metrics["Min LI Agent ID"]).strip()] += 1
+        if str(metrics["Min LI Agent Type"]).strip():
+            yrec["min_types"][str(metrics["Min LI Agent Type"]).strip()] += 1
+
+    def write_outputs(self, output_dir, combined_identifier):
+        month_rows = []
+        for (y, m), rec in sorted(self.month_data.items()):
+            n = max(rec["count"], 1)
+            month_rows.append({
+                "Year": y,
+                "Month": m,
+                "MonthName": rec["month_name"],
                 "LI energy-weighted avg": rec["sum_li_ewa"] / n,
                 "LI simple avg": rec["sum_li_avg"] / n,
                 "LI max": rec["sum_li_max"] / n,
@@ -814,20 +763,17 @@ class LIMonthlyAggregator:
                 "Sellers with LI>0": rec["sum_pos"] / n,
                 "Sellers with LI>0.1": rec["sum_pos10"] / n,
                 "Seller count (Energy>0)": rec["sum_count"] / n,
-                "Max LI Agent ID (mode)": (rec["max_id"].most_common(1)[0][0] if rec["max_id"] else ""),
-                "Max LI Agent Type (mode)": (rec["max_type"].most_common(1)[0][0] if rec["max_type"] else ""),
-                "Min LI Agent ID (mode)": (rec["min_id"].most_common(1)[0][0] if rec["min_id"] else ""),
-                "Min LI Agent Type (mode)": (rec["min_type"].most_common(1)[0][0] if rec["min_type"] else ""),
+                "Max LI Agent ID (mode)": rec["max_ids"].most_common(1)[0][0] if rec["max_ids"] else "",
+                "Max LI Agent Type (mode)": rec["max_types"].most_common(1)[0][0] if rec["max_types"] else "",
+                "Min LI Agent ID (mode)": rec["min_ids"].most_common(1)[0][0] if rec["min_ids"] else "",
+                "Min LI Agent Type (mode)": rec["min_types"].most_common(1)[0][0] if rec["min_types"] else "",
             })
-        dfm = pd.DataFrame(m_rows).sort_values(["Year", "Month"])
-        dfm = dfm.merge(fail_month_df, on=["Year", "Month"], how="left")
-        dfm.to_csv("li_monthly_by_year.csv", sep=";", index=False)
 
-        y_rows = []
-        for Y, rec in sorted(self.y.items()):
-            n = max(1, rec["n"])
-            y_rows.append({
-                "Year": Y,
+        year_rows = []
+        for y, rec in sorted(self.year_data.items()):
+            n = max(rec["count"], 1)
+            year_rows.append({
+                "Year": y,
                 "LI energy-weighted avg": rec["sum_li_ewa"] / n,
                 "LI simple avg": rec["sum_li_avg"] / n,
                 "LI max": rec["sum_li_max"] / n,
@@ -835,342 +781,824 @@ class LIMonthlyAggregator:
                 "Sellers with LI>0": rec["sum_pos"] / n,
                 "Sellers with LI>0.1": rec["sum_pos10"] / n,
                 "Seller count (Energy>0)": rec["sum_count"] / n,
-                "Max LI Agent ID (mode)": (rec["max_id"].most_common(1)[0][0] if rec["max_id"] else ""),
-                "Max LI Agent Type (mode)": (rec["max_type"].most_common(1)[0][0] if rec["max_type"] else ""),
-                "Min LI Agent ID (mode)": (rec["min_id"].most_common(1)[0][0] if rec["min_id"] else ""),
-                "Min LI Agent Type (mode)": (rec["min_type"].most_common(1)[0][0] if rec["min_type"] else ""),
+                "Max LI Agent ID (mode)": rec["max_ids"].most_common(1)[0][0] if rec["max_ids"] else "",
+                "Max LI Agent Type (mode)": rec["max_types"].most_common(1)[0][0] if rec["max_types"] else "",
+                "Min LI Agent ID (mode)": rec["min_ids"].most_common(1)[0][0] if rec["min_ids"] else "",
+                "Min LI Agent Type (mode)": rec["min_types"].most_common(1)[0][0] if rec["min_types"] else "",
             })
-        dfy = pd.DataFrame(y_rows)
-        dfy = dfy.merge(fail_year_df, on=["Year"], how="left")
-        dfy.to_csv("li_yearly_avg.csv", sep=";", index=False)
+
+        pd.DataFrame(month_rows).to_csv(
+            os.path.join(output_dir, f"li_monthly_by_year_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
+
+        pd.DataFrame(year_rows).to_csv(
+            os.path.join(output_dir, f"li_yearly_avg_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
+
+# -------------------------------------------------
+# BATTERY INVENTORY FOR CONVENTIONAL CASE
+# -------------------------------------------------
+# Weighted-average acquisition cost of stored energy
+# Example:
+# charged 10% at 8 and 40% at 10
+# avg cost = (0.10*8 + 0.40*10) / 0.50 = 9.6
+
+class BatteryWeightedCostInventory:
+    def __init__(self):
+        # battery_id -> {"energy": float, "cost_value": float}
+        self.state = defaultdict(lambda: {"energy": 0.0, "cost_value": 0.0})
+
+    def charge(self, battery_id, energy_kwh, actual_charge_price):
+        if energy_kwh is None or energy_kwh <= 0:
+            return
+        if actual_charge_price is None or pd.isna(actual_charge_price):
+            return
+
+        self.state[battery_id]["energy"] += float(energy_kwh)
+        self.state[battery_id]["cost_value"] += float(energy_kwh) * float(actual_charge_price)
+
+    def average_cost(self, battery_id):
+        st = self.state[battery_id]
+        if st["energy"] <= 1e-12:
+            return np.nan
+        return st["cost_value"] / st["energy"]
+
+    def discharge(self, battery_id, energy_kwh):
+        """
+        Uses weighted-average cost for the discharged energy and
+        reduces inventory accordingly.
+        """
+        if energy_kwh is None or energy_kwh <= 0:
+            return np.nan
+
+        st = self.state[battery_id]
+        if st["energy"] <= 1e-12:
+            return np.nan
+
+        avg_cost = st["cost_value"] / st["energy"]
+        used = min(float(energy_kwh), st["energy"])
+
+        st["energy"] -= used
+        st["cost_value"] -= used * avg_cost
+
+        if st["energy"] < 1e-12:
+            st["energy"] = 0.0
+            st["cost_value"] = 0.0
+
+        return avg_cost
 
 
-# ------------------------------
-# Optional per-timestep writers (unchanged, omitted for brevity)
-# ------------------------------
+# -------------------------------------------------
+# SMALL HELPERS
+# -------------------------------------------------
 
-class RSIMetricsWriter:
-    def __init__(self, base_filename="data_results_rsi"):
-        self.base_filename = base_filename
-        self.file_index = 0
-        self.current_file = self._open_new_file()
-        self.current_entry_count = 0
-
-    def _open_new_file(self):
-        filename = f"{self.base_filename}_{self.file_index}.csv"
-        return open(filename, "w", encoding="utf-8", newline="")
-
-    def write_rsi(self, results):
-        try:
-            dt = results["date"]
-            if dt.day == 1 and dt.hour == 0 and dt.minute == 0 and dt.second == 0:
-                self.current_file.close()
-                self.file_index += 1
-                self.current_file = self._open_new_file()
-                self.current_entry_count = 0
-
-            demand = _rsi_get_pivotal_demand(results, prefer_fixed=True)
-            capacities = _rsi_derive_capacities_by_seller(results, seller_col="Agent ID")
-            per_seller = _rsi_per_seller(capacities, demand)
-
-            rsi_min = per_seller[0]["RSI"] if per_seller else float("inf")
-            by_cap = sorted(capacities.items(), key=lambda kv: kv[1], reverse=True)
-            largest = [by_cap[0][0]] if by_cap else []
-            top2 = [g for g, _ in by_cap[:2]]
-            rsi_big1 = _rsi_for_subset(capacities, demand, largest) if largest else float("inf")
-            rsi_top2 = _rsi_for_subset(capacities, demand, top2) if len(top2) == 2 else float("inf")
-            pivotal_count = sum(1 for r in per_seller if r["RSI"] < 1.0)
-
-            entry = pd.DataFrame([[
-                dt.strftime("%d.%m.%Y %H:%M"),
-                rsi_min,
-                rsi_big1,
-                rsi_top2,
-                pivotal_count,
-                (largest[0] if largest else ""),
-                ",".join(map(str, top2)) if len(top2) else ""
-            ]], columns=[
-                "Date",
-                "RSI min (all sellers)",
-                "RSI (largest seller)",
-                "RSI (top-2 sellers)",
-                "Pivotal sellers count",
-                "Largest seller Agent ID",
-                "Top-2 Agent IDs (by capacity)"
-            ])
-
-            if self.current_entry_count == 0:
-                self.current_file.write(";".join(entry.columns) + "\n")
-                self.current_entry_count += 1
-
-            self.current_file.write(";".join(map(str, entry.loc[0].tolist())) + "\n")
-
-        except Exception:
-            logger.error("Error writing RSI entry", exc_info=True)
-
-    def close(self):
-        if self.current_file:
-            self.current_file.close()
-
-
-class HHIMetricsWriter:
-    def __init__(self, base_filename="data_results_hhi"):
-        self.base_filename = base_filename
-        self.file_index = 0
-        self.current_file = self._open_new_file()
-        self.current_entry_count = 0
-
-    def _open_new_file(self):
-        filename = f"{self.base_filename}_{self.file_index}.csv"
-        return open(filename, "w", encoding="utf-8", newline="")
-
-    def write_hhi(self, results):
-        try:
-            dt = results["date"]
-            if dt.day == 1 and dt.hour == 0 and dt.minute == 0 and dt.second == 0:
-                self.current_file.close()
-                self.file_index += 1
-                self.current_file = self._open_new_file()
-                self.current_entry_count = 0
-
-            metrics = _compute_hhi_metrics(results)
-
-            entry = pd.DataFrame([[
-                dt.strftime("%d.%m.%Y %H:%M"),
-                metrics["HHI (0-1)"],
-                metrics["HHI (0-10000)"],
-                metrics["CR1 (largest share)"],
-                metrics["CR2 (top-2 share)"],
-                metrics["Active sellers count (HHI)"],
-                metrics["Largest seller Agent ID (HHI)"],
-                metrics["Largest seller Agent Type (HHI)"],
-                metrics["Top-2 Agent IDs (HHI)"],
-                metrics["Top-2 Agent Types (HHI)"],
-            ]], columns=[
-                "Date",
-                "HHI (0-1)",
-                "HHI (0-10000)",
-                "CR1 (largest share)",
-                "CR2 (top-2 share)",
-                "Active sellers count (HHI)",
-                "Largest seller Agent ID (HHI)",
-                "Largest seller Agent Type (HHI)",
-                "Top-2 Agent IDs (HHI)",
-                "Top-2 Agent Types (HHI)",
-            ])
-
-            if self.current_entry_count == 0:
-                self.current_file.write(";".join(entry.columns) + "\n")
-                self.current_entry_count += 1
-
-            self.current_file.write(";".join(map(str, entry.loc[0].tolist())) + "\n")
-
-        except Exception:
-            logger.error("Error writing HHI entry", exc_info=True)
-
-    def close(self):
-        if self.current_file:
-            self.current_file.close()
-
-
-class LIMetricsWriter:
-    def __init__(self, base_filename="data_results_li"):
-        self.base_filename = base_filename
-        self.file_index = 0
-        self.current_file = self._open_new_file()
-        self.current_entry_count = 0
-
-    def _open_new_file(self):
-        filename = f"{self.base_filename}_{self.file_index}.csv"
-        return open(filename, "w", encoding="utf-8", newline="")
-
-    def write_li(self, results):
-        try:
-            dt = results["date"]
-            if dt.day == 1 and dt.hour == 0 and dt.minute == 0 and dt.second == 0:
-                self.current_file.close()
-                self.file_index += 1
-                self.current_file = self._open_new_file()
-                self.current_entry_count = 0
-
-            metrics = _compute_li_metrics(results)
-
-            entry = pd.DataFrame([[
-                dt.strftime("%d.%m.%Y %H:%M"),
-                metrics["LI energy-weighted avg"],
-                metrics["LI simple avg"],
-                metrics["LI max"],
-                metrics["LI min"],
-                metrics["Sellers with LI>0"],
-                metrics["Sellers with LI>0.1"],
-                metrics["Seller count (Energy>0)"],
-                metrics["Max LI Agent ID"],
-                metrics["Max LI Agent Type"],
-                metrics["Min LI Agent ID"],
-                metrics["Min LI Agent Type"],
-            ]], columns=[
-                "Date",
-                "LI energy-weighted avg",
-                "LI simple avg",
-                "LI max",
-                "LI min",
-                "Sellers with LI>0",
-                "Sellers with LI>0.1",
-                "Seller count (Energy>0)",
-                "Max LI Agent ID",
-                "Max LI Agent Type",
-                "Min LI Agent ID",
-                "Min LI Agent Type",
-            ])
-
-            if self.current_entry_count == 0:
-                self.current_file.write(";".join(entry.columns) + "\n")
-                self.current_entry_count += 1
-
-            self.current_file.write(";".join(map(str, entry.loc[0].tolist())) + "\n")
-
-        except Exception:
-            logger.error("Error writing Lerner (LI) entry", exc_info=True)
-
-    def close(self):
-        if self.current_file:
-            self.current_file.close()
-
-
-# ------------------------------
-# Main run
-# ------------------------------
-
-def _end_date_plus_years(start, years: int):
+def _safe_num(x, default=0.0):
     try:
-        return start.replace(year=start.year + years, hour=23, minute=59, second=59, microsecond=0)
-    except ValueError:
-        return start + timedelta(days=365 * years)
+        if pd.isna(x):
+            return default
+        return float(x)
+    except Exception:
+        return default
 
 
-def main():
-    writer = EntryWriter() if ENABLE_KPI_TIMESTEP else None
-    rsi_writer = RSIMetricsWriter() if ENABLE_RSI_TIMESTEP else None
-    hhi_writer = HHIMetricsWriter() if ENABLE_HHI_TIMESTEP else None
-    li_writer = LIMetricsWriter() if ENABLE_LI_TIMESTEP else None
+def _get_type_col(df):
+    if "Agent Type" in df.columns:
+        return "Agent Type"
+    if "AgentType" in df.columns:
+        return "AgentType"
+    return None
 
-    rsi_monthly = RSIMonthlyAggregator()
-    hhi_monthly = HHIMonthlyAggregator()
-    li_monthly = LIMonthlyAggregator()
 
-    failstats = FailureStats()
+def _norm_type(x):
+    if x is None or pd.isna(x):
+        return ""
+    return str(x).strip().lower()
 
-    END = _end_date_plus_years(model.current_date, SIM_YEARS)
-    logger.info("Simulation start: %s | target end: %s | timestep: %s",
-                model.current_date, END, getattr(model, "timestep", None))
 
-    n = 0
-    ok_steps = 0
-    fail_steps = 0
-    last_good_result = None
+def _is_battery(agent_type):
+    t = _norm_type(agent_type)
+    return ("battery" in t) or ("storage" in t)
 
-    while model.current_date < END:
-        prev_date = model.current_date
-        try:
-            model.step()
-            result = model.results[int(model.stepcount)]
-            dt = result.get("date", model.current_date)
 
-            if isinstance(result.get("supply"), pd.DataFrame):
-                if writer:
-                    writer.write_entry(result)
-                if rsi_writer:
-                    rsi_writer.write_rsi(result)
-                if hhi_writer:
-                    hhi_writer.write_hhi(result)
-                if li_writer:
-                    li_writer.write_li(result)
+def _is_ext_grid(agent_type):
+    t = _norm_type(agent_type)
+    return ("ext_grid" in t) or ("external" in t) or (t == "grid")
 
-                rsi_monthly.add(_compute_rsi_metrics(result))
-                hhi_monthly.add(_compute_hhi_metrics(result))
-                li_monthly.add(_compute_li_metrics(result))
 
-                last_good_result = result
-                ok_steps += 1
-                failstats.record(dt, ok=True, filled=False)
+def _is_res_pv(agent_type):
+    t = _norm_type(agent_type)
+    return ("pv" in t) or ("res" in t) or ("solar" in t)
+
+
+def _get_buyer_price(row):
+    for c in ["bid price [€/kWh]", "Bid price [€/kWh]"]:
+        if c in row.index:
+            return _safe_num(row[c], np.nan)
+    return np.nan
+
+
+def _get_seller_min_price(row):
+    # used for optimal battery sell and generic sellers
+    for c in ["ask price [€/kWh]", "Ask price [€/kWh]"]:
+        if c in row.index:
+            return _safe_num(row[c], np.nan)
+    return np.nan
+
+
+# -------------------------------------------------
+# BUYER FORMULAS
+# -------------------------------------------------
+
+def _buyer_surplus(row, clearing_price):
+    """
+    Buyer side:
+    AdjNBS = Pcleared * (buy_price - clearing_price)
+
+    This is a practical model implementation of the paper's buyer-side
+    adjusted net buyer surplus idea.
+    """
+    e_buy = _safe_num(row.get("Energy bought [kWh]", 0.0))
+    if e_buy <= 0:
+        return 0.0
+
+    buy_price = _get_buyer_price(row)
+    if pd.isna(buy_price):
+        buy_price = 0.0
+
+    return e_buy * (buy_price - clearing_price)
+
+
+# -------------------------------------------------
+# SELLER FORMULAS
+# -------------------------------------------------
+
+def _seller_ext_grid_surplus(row, clearing_price, da_price):
+    """
+    NSS = Pcleared * (clearing_price - DA_price)
+    """
+    e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+    if e_sell <= 0:
+        return 0.0
+
+    return e_sell * (clearing_price - da_price)
+
+
+def _seller_res_pv_surplus(row, clearing_price):
+    """
+    NSS = Pcleared * (clearing_price - 0)
+    assuming variable PV/RES cost = 0
+    """
+    e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+    if e_sell <= 0:
+        return 0.0
+
+    return e_sell * clearing_price
+
+
+def _seller_generic_surplus(row, clearing_price):
+    """
+    Optional generic seller fallback:
+    NSS = Pcleared * (clearing_price - min_sell_price)
+    """
+    e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+    if e_sell <= 0:
+        return 0.0
+
+    min_sell_price = _get_seller_min_price(row)
+    if pd.isna(min_sell_price):
+        min_sell_price = 0.0
+
+    return e_sell * (clearing_price - min_sell_price)
+
+
+# -------------------------------------------------
+# BATTERY FORMULAS
+# -------------------------------------------------
+
+def _battery_buy_surplus(row, clearing_price):
+    """
+    Battery as buyer:
+    AdjNBS = Pcleared * (buy_price - clearing_price)
+    """
+    e_buy = _safe_num(row.get("Energy bought [kWh]", 0.0))
+    if e_buy <= 0:
+        return 0.0
+
+    buy_price = _get_buyer_price(row)
+    if pd.isna(buy_price):
+        buy_price = 0.0
+
+    return e_buy * (buy_price - clearing_price)
+
+
+def _battery_sell_surplus_conventional(row, clearing_price, battery_inventory, battery_id):
+    """
+    Conventional benchmark case:
+    battery selling cost = internal weighted-average charged cost
+    """
+    e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+    if e_sell <= 0:
+        return 0.0, np.nan
+
+    mc_internal = battery_inventory.discharge(battery_id, e_sell)
+    if pd.isna(mc_internal):
+        mc_internal = 0.0
+
+    return e_sell * (clearing_price - mc_internal), mc_internal
+
+
+def _battery_sell_surplus_optimal(row, clearing_price):
+    """
+    Optimal / optimization case from your latest note:
+    NSS = Pcleared * (clearing_price - min_sell_price)
+    """
+    e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+    if e_sell <= 0:
+        return 0.0, np.nan
+
+    min_sell_price = _get_seller_min_price(row)
+    if pd.isna(min_sell_price):
+        min_sell_price = 0.0
+
+    return e_sell * (clearing_price - min_sell_price), min_sell_price
+
+
+# -------------------------------------------------
+# CONVENTIONAL CASE: AdjTNSC
+# -------------------------------------------------
+
+def _compute_adj_tns_conventional(results, current_date, clearing_price, da_price, battery_inventory):
+    agents = results.get("agents")
+    if not isinstance(agents, pd.DataFrame) or agents.empty:
+        return {
+            "Date": current_date,
+            "AdjTNSC": np.nan,
+            "AdjNBS buyers C": np.nan,
+            "NSS sellers C": np.nan,
+            "AdjNBS battery buy C": np.nan,
+            "NSS battery sell C": np.nan,
+            "Battery MC avg C": np.nan,
+            "Battery sellers C": 0,
+        }
+
+    df = agents.copy()
+    type_col = _get_type_col(df)
+    if type_col is None:
+        df["Agent Type"] = ""
+        type_col = "Agent Type"
+
+    for c in ["Energy bought [kWh]", "Energy sold [kWh]"]:
+        if c not in df.columns:
+            df[c] = 0.0
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+
+    if "Agent ID" not in df.columns:
+        df["Agent ID"] = df.index.astype(str)
+
+    # first update battery inventory from charging at ACTUAL market clearing price
+    for _, row in df.iterrows():
+        aid = str(row["Agent ID"])
+        atype = row[type_col]
+
+        if _is_battery(atype):
+            e_buy = _safe_num(row.get("Energy bought [kWh]", 0.0))
+            if e_buy > 0:
+                battery_inventory.charge(aid, e_buy, clearing_price)
+
+    adj_nbs_buyers_c = 0.0
+    nss_sellers_c = 0.0
+    adj_nbs_battery_buy_c = 0.0
+    nss_battery_sell_c = 0.0
+    battery_mc_used = []
+
+    for _, row in df.iterrows():
+        aid = str(row["Agent ID"])
+        atype = row[type_col]
+        e_buy = _safe_num(row.get("Energy bought [kWh]", 0.0))
+        e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+
+        # battery
+        if _is_battery(atype):
+            if e_buy > 0:
+                adj_nbs_battery_buy_c += _battery_buy_surplus(row, clearing_price)
+            if e_sell > 0:
+                val, mc = _battery_sell_surplus_conventional(
+                    row=row,
+                    clearing_price=clearing_price,
+                    battery_inventory=battery_inventory,
+                    battery_id=aid
+                )
+                nss_battery_sell_c += val
+                if not pd.isna(mc):
+                    battery_mc_used.append(mc)
+            continue
+
+        # non-battery buyers
+        if e_buy > 0:
+            adj_nbs_buyers_c += _buyer_surplus(row, clearing_price)
+
+        # non-battery sellers
+        if e_sell > 0:
+            if _is_ext_grid(atype):
+                nss_sellers_c += _seller_ext_grid_surplus(row, clearing_price, da_price)
+            elif _is_res_pv(atype):
+                nss_sellers_c += _seller_res_pv_surplus(row, clearing_price)
             else:
-                logger.error("Bad result object at %s — skipping write.", model.current_date)
-                ok_steps += 1
-                failstats.record(model.current_date, ok=True, filled=False)
+                nss_sellers_c += _seller_generic_surplus(row, clearing_price)
 
-        except Exception:
-            fail_steps += 1
+    adj_tns_c = adj_nbs_buyers_c + nss_sellers_c + adj_nbs_battery_buy_c + nss_battery_sell_c
 
-            # advance time even on failure
-            model.stepcount += 1
-            model.current_date += model.timestep
-            dt = model.current_date
-
-            filled_used = False
-            if RSI_FILL_ON_FAILURE and last_good_result is not None:
-                fake = dict(last_good_result)
-                fake["date"] = dt
-                try:
-                    rsi_monthly.add(_compute_rsi_metrics(fake))
-                    hhi_monthly.add(_compute_hhi_metrics(fake))
-                    li_monthly.add(_compute_li_metrics(fake))
-                    logger.warning("RSI/HHI/LI filled using last snapshot for %s", dt)
-                    filled_used = True
-                except Exception:
-                    logger.error("RSI/HHI/LI fill failed at %s", dt, exc_info=True)
-
-            failstats.record(dt, ok=False, filled=filled_used)
-
-            logger.error("model.step() failed at %s (ok=%d, fail=%d, streak=%d, max_streak=%d).",
-                         prev_date, ok_steps, fail_steps,
-                         failstats.consecutive_fail, failstats.observed_max_fail_streak,
-                         exc_info=True)
-
-            if STOP_ON_FAIL_STREAK and failstats.consecutive_fail >= MAX_FAIL_STREAK:
-                logger.error("Stopping due to MAX_FAIL_STREAK limit: %d", MAX_FAIL_STREAK)
-                break
-
-        if model.current_date == prev_date:
-            logger.warning("Date did not advance; forcing +timestep from %s", prev_date)
-            model.current_date += model.timestep
-
-        if n % 1000 == 0:
-            logger.info("Progress: step %d | date %s (ok=%d, fail=%d, streak=%d, max_streak=%d)",
-                        n, model.current_date, ok_steps, fail_steps,
-                        failstats.consecutive_fail, failstats.observed_max_fail_streak)
-        n += 1
-
-    if writer:
-        writer.close()
-    if rsi_writer:
-        rsi_writer.close()
-    if hhi_writer:
-        hhi_writer.close()
-    if li_writer:
-        li_writer.close()
-
-    fail_month_df = failstats.month_df()
-    fail_year_df = failstats.year_df()
-
-    rsi_monthly.finish(fail_month_df, fail_year_df)
-    hhi_monthly.finish(fail_month_df, fail_year_df)
-    li_monthly.finish(fail_month_df, fail_year_df)
-
-    pd.DataFrame([{
-        "ok_steps": ok_steps,
-        "fail_steps": fail_steps,
-        "observed_max_fail_streak": failstats.observed_max_fail_streak,
-        "max_fail_streak_limit": MAX_FAIL_STREAK,
-        "stop_on_fail_streak": STOP_ON_FAIL_STREAK,
-        "ended_at": model.current_date,
-        "target_end": END,
-    }]).to_csv("run_summary.csv", sep=";", index=False)
-
-    fail_month_df.to_csv("failures_monthly.csv", sep=";", index=False)
-    fail_year_df.to_csv("failures_yearly.csv", sep=";", index=False)
-
-    logger.info("Done. Wrote KPI CSVs + run_summary.csv + failures_monthly.csv + failures_yearly.csv")
+    return {
+        "Date": current_date,
+        "AdjTNSC": adj_tns_c,
+        "AdjNBS buyers C": adj_nbs_buyers_c,
+        "NSS sellers C": nss_sellers_c,
+        "AdjNBS battery buy C": adj_nbs_battery_buy_c,
+        "NSS battery sell C": nss_battery_sell_c,
+        "Battery MC avg C": float(np.mean(battery_mc_used)) if len(battery_mc_used) > 0 else np.nan,
+        "Battery sellers C": len(battery_mc_used),
+    }
 
 
-if __name__ == "__main__":
-    main()
+# -------------------------------------------------
+# OPTIMAL CASE: AdjTNSR
+# -------------------------------------------------
+
+def _compute_adj_tns_optimal(results, current_date, clearing_price, da_price):
+    agents = results.get("agents")
+    if not isinstance(agents, pd.DataFrame) or agents.empty:
+        return {
+            "Date": current_date,
+            "AdjTNSR": np.nan,
+            "AdjNBS buyers R": np.nan,
+            "NSS sellers R": np.nan,
+            "AdjNBS battery buy R": np.nan,
+            "NSS battery sell R": np.nan,
+            "Battery min-sell-price avg R": np.nan,
+            "Battery sellers R": 0,
+        }
+
+    df = agents.copy()
+    type_col = _get_type_col(df)
+    if type_col is None:
+        df["Agent Type"] = ""
+        type_col = "Agent Type"
+
+    for c in ["Energy bought [kWh]", "Energy sold [kWh]"]:
+        if c not in df.columns:
+            df[c] = 0.0
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+
+    if "Agent ID" not in df.columns:
+        df["Agent ID"] = df.index.astype(str)
+
+    adj_nbs_buyers_r = 0.0
+    nss_sellers_r = 0.0
+    adj_nbs_battery_buy_r = 0.0
+    nss_battery_sell_r = 0.0
+    battery_min_sell_used = []
+
+    for _, row in df.iterrows():
+        atype = row[type_col]
+        e_buy = _safe_num(row.get("Energy bought [kWh]", 0.0))
+        e_sell = _safe_num(row.get("Energy sold [kWh]", 0.0))
+
+        # battery
+        if _is_battery(atype):
+            if e_buy > 0:
+                adj_nbs_battery_buy_r += _battery_buy_surplus(row, clearing_price)
+            if e_sell > 0:
+                val, min_sell = _battery_sell_surplus_optimal(row, clearing_price)
+                nss_battery_sell_r += val
+                if not pd.isna(min_sell):
+                    battery_min_sell_used.append(min_sell)
+            continue
+
+        # non-battery buyers
+        if e_buy > 0:
+            adj_nbs_buyers_r += _buyer_surplus(row, clearing_price)
+
+        # non-battery sellers
+        if e_sell > 0:
+            if _is_ext_grid(atype):
+                nss_sellers_r += _seller_ext_grid_surplus(row, clearing_price, da_price)
+            elif _is_res_pv(atype):
+                nss_sellers_r += _seller_res_pv_surplus(row, clearing_price)
+            else:
+                nss_sellers_r += _seller_generic_surplus(row, clearing_price)
+
+    adj_tns_r = adj_nbs_buyers_r + nss_sellers_r + adj_nbs_battery_buy_r + nss_battery_sell_r
+
+    return {
+        "Date": current_date,
+        "AdjTNSR": adj_tns_r,
+        "AdjNBS buyers R": adj_nbs_buyers_r,
+        "NSS sellers R": nss_sellers_r,
+        "AdjNBS battery buy R": adj_nbs_battery_buy_r,
+        "NSS battery sell R": nss_battery_sell_r,
+        "Battery min-sell-price avg R": float(np.mean(battery_min_sell_used)) if len(battery_min_sell_used) > 0 else np.nan,
+        "Battery sellers R": len(battery_min_sell_used),
+    }
+
+
+# -------------------------------------------------
+# BOTH CASES TOGETHER + AdjOEI
+# -------------------------------------------------
+
+def _compute_adj_tns_both_cases(
+    results,
+    current_date,
+    clearing_price,
+    da_price,
+    battery_inventory_conventional,
+):
+    m_c = _compute_adj_tns_conventional(
+        results=results,
+        current_date=current_date,
+        clearing_price=clearing_price,
+        da_price=da_price,
+        battery_inventory=battery_inventory_conventional,
+    )
+
+    m_r = _compute_adj_tns_optimal(
+        results=results,
+        current_date=current_date,
+        clearing_price=clearing_price,
+        da_price=da_price,
+    )
+
+    adj_tns_c = m_c["AdjTNSC"]
+    adj_tns_r = m_r["AdjTNSR"]
+
+    if pd.notna(adj_tns_c) and abs(adj_tns_c) > 1e-12:
+        adj_oei = adj_tns_r / adj_tns_c
+    else:
+        adj_oei = np.nan
+
+    out = {
+        "Date": current_date,
+
+        "AdjTNSC": adj_tns_c,
+        "AdjTNSR": adj_tns_r,
+        "AdjOEI": adj_oei,
+
+        "AdjNBS buyers C": m_c["AdjNBS buyers C"],
+        "NSS sellers C": m_c["NSS sellers C"],
+        "AdjNBS battery buy C": m_c["AdjNBS battery buy C"],
+        "NSS battery sell C": m_c["NSS battery sell C"],
+        "Battery MC avg C": m_c["Battery MC avg C"],
+        "Battery sellers C": m_c["Battery sellers C"],
+
+        "AdjNBS buyers R": m_r["AdjNBS buyers R"],
+        "NSS sellers R": m_r["NSS sellers R"],
+        "AdjNBS battery buy R": m_r["AdjNBS battery buy R"],
+        "NSS battery sell R": m_r["NSS battery sell R"],
+        "Battery min-sell-price avg R": m_r["Battery min-sell-price avg R"],
+        "Battery sellers R": m_r["Battery sellers R"],
+    }
+    return out
+
+
+# -------------------------------------------------
+# MONTHLY / YEARLY AGGREGATOR
+# -------------------------------------------------
+
+class AdjTNSMonthlyAggregator:
+    def __init__(self):
+        self.month_data = {}
+        self.year_data = {}
+
+    def _init_rec(self, dt=None):
+        return {
+            "month_name": dt.strftime("%b") if dt is not None else "",
+            "count": 0,
+
+            "sum_AdjTNSC": 0.0,
+            "sum_AdjTNSR": 0.0,
+            "sum_AdjOEI": 0.0,
+            "valid_AdjOEI": 0,
+
+            "sum_AdjNBS_buyers_C": 0.0,
+            "sum_NSS_sellers_C": 0.0,
+            "sum_AdjNBS_battery_buy_C": 0.0,
+            "sum_NSS_battery_sell_C": 0.0,
+            "sum_Battery_MC_avg_C": 0.0,
+            "valid_Battery_MC_avg_C": 0,
+            "sum_Battery_sellers_C": 0.0,
+
+            "sum_AdjNBS_buyers_R": 0.0,
+            "sum_NSS_sellers_R": 0.0,
+            "sum_AdjNBS_battery_buy_R": 0.0,
+            "sum_NSS_battery_sell_R": 0.0,
+            "sum_Battery_min_sell_price_avg_R": 0.0,
+            "valid_Battery_min_sell_price_avg_R": 0,
+            "sum_Battery_sellers_R": 0.0,
+        }
+
+    def add(self, m):
+        dt = m["Date"]
+        y, mo = dt.year, dt.month
+        mkey = (y, mo)
+
+        if mkey not in self.month_data:
+            self.month_data[mkey] = self._init_rec(dt)
+        if y not in self.year_data:
+            self.year_data[y] = self._init_rec()
+
+        for rec in [self.month_data[mkey], self.year_data[y]]:
+            rec["count"] += 1
+
+            for src, key in [
+                ("AdjTNSC", "sum_AdjTNSC"),
+                ("AdjTNSR", "sum_AdjTNSR"),
+
+                ("AdjNBS buyers C", "sum_AdjNBS_buyers_C"),
+                ("NSS sellers C", "sum_NSS_sellers_C"),
+                ("AdjNBS battery buy C", "sum_AdjNBS_battery_buy_C"),
+                ("NSS battery sell C", "sum_NSS_battery_sell_C"),
+                ("Battery sellers C", "sum_Battery_sellers_C"),
+
+                ("AdjNBS buyers R", "sum_AdjNBS_buyers_R"),
+                ("NSS sellers R", "sum_NSS_sellers_R"),
+                ("AdjNBS battery buy R", "sum_AdjNBS_battery_buy_R"),
+                ("NSS battery sell R", "sum_NSS_battery_sell_R"),
+                ("Battery sellers R", "sum_Battery_sellers_R"),
+            ]:
+                if pd.notna(m[src]):
+                    rec[key] += m[src]
+
+            if pd.notna(m["AdjOEI"]):
+                rec["sum_AdjOEI"] += m["AdjOEI"]
+                rec["valid_AdjOEI"] += 1
+
+            if pd.notna(m["Battery MC avg C"]):
+                rec["sum_Battery_MC_avg_C"] += m["Battery MC avg C"]
+                rec["valid_Battery_MC_avg_C"] += 1
+
+            if pd.notna(m["Battery min-sell-price avg R"]):
+                rec["sum_Battery_min_sell_price_avg_R"] += m["Battery min-sell-price avg R"]
+                rec["valid_Battery_min_sell_price_avg_R"] += 1
+
+    def write_outputs(self, output_dir, combined_identifier):
+        month_rows = []
+        for (y, mo), rec in sorted(self.month_data.items()):
+            n = max(rec["count"], 1)
+            month_rows.append({
+                "Year": y,
+                "Month": mo,
+                "MonthName": rec["month_name"],
+
+                "AdjTNSC": rec["sum_AdjTNSC"] / n,
+                "AdjTNSR": rec["sum_AdjTNSR"] / n,
+                "AdjOEI": (rec["sum_AdjOEI"] / rec["valid_AdjOEI"]) if rec["valid_AdjOEI"] > 0 else np.nan,
+
+                "AdjNBS buyers C": rec["sum_AdjNBS_buyers_C"] / n,
+                "NSS sellers C": rec["sum_NSS_sellers_C"] / n,
+                "AdjNBS battery buy C": rec["sum_AdjNBS_battery_buy_C"] / n,
+                "NSS battery sell C": rec["sum_NSS_battery_sell_C"] / n,
+                "Battery MC avg C": (
+                    rec["sum_Battery_MC_avg_C"] / rec["valid_Battery_MC_avg_C"]
+                ) if rec["valid_Battery_MC_avg_C"] > 0 else np.nan,
+                "Battery sellers C": rec["sum_Battery_sellers_C"] / n,
+
+                "AdjNBS buyers R": rec["sum_AdjNBS_buyers_R"] / n,
+                "NSS sellers R": rec["sum_NSS_sellers_R"] / n,
+                "AdjNBS battery buy R": rec["sum_AdjNBS_battery_buy_R"] / n,
+                "NSS battery sell R": rec["sum_NSS_battery_sell_R"] / n,
+                "Battery min-sell-price avg R": (
+                    rec["sum_Battery_min_sell_price_avg_R"] / rec["valid_Battery_min_sell_price_avg_R"]
+                ) if rec["valid_Battery_min_sell_price_avg_R"] > 0 else np.nan,
+                "Battery sellers R": rec["sum_Battery_sellers_R"] / n,
+            })
+
+        year_rows = []
+        for y, rec in sorted(self.year_data.items()):
+            n = max(rec["count"], 1)
+            year_rows.append({
+                "Year": y,
+
+                "AdjTNSC": rec["sum_AdjTNSC"] / n,
+                "AdjTNSR": rec["sum_AdjTNSR"] / n,
+                "AdjOEI": (rec["sum_AdjOEI"] / rec["valid_AdjOEI"]) if rec["valid_AdjOEI"] > 0 else np.nan,
+
+                "AdjNBS buyers C": rec["sum_AdjNBS_buyers_C"] / n,
+                "NSS sellers C": rec["sum_NSS_sellers_C"] / n,
+                "AdjNBS battery buy C": rec["sum_AdjNBS_battery_buy_C"] / n,
+                "NSS battery sell C": rec["sum_NSS_battery_sell_C"] / n,
+                "Battery MC avg C": (
+                    rec["sum_Battery_MC_avg_C"] / rec["valid_Battery_MC_avg_C"]
+                ) if rec["valid_Battery_MC_avg_C"] > 0 else np.nan,
+                "Battery sellers C": rec["sum_Battery_sellers_C"] / n,
+
+                "AdjNBS buyers R": rec["sum_AdjNBS_buyers_R"] / n,
+                "NSS sellers R": rec["sum_NSS_sellers_R"] / n,
+                "AdjNBS battery buy R": rec["sum_AdjNBS_battery_buy_R"] / n,
+                "NSS battery sell R": rec["sum_NSS_battery_sell_R"] / n,
+                "Battery min-sell-price avg R": (
+                    rec["sum_Battery_min_sell_price_avg_R"] / rec["valid_Battery_min_sell_price_avg_R"]
+                ) if rec["valid_Battery_min_sell_price_avg_R"] > 0 else np.nan,
+                "Battery sellers R": rec["sum_Battery_sellers_R"] / n,
+            })
+
+        pd.DataFrame(month_rows).to_csv(
+            os.path.join(output_dir, f"adj_tns_monthly_by_year_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
+
+        pd.DataFrame(year_rows).to_csv(
+            os.path.join(output_dir, f"adj_tns_yearly_avg_{combined_identifier}.csv"),
+            sep=";",
+            index=False
+        )
+
+print(f"Process rank {rank} of {size} started")
+
+if rank == 0:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default="config.yml")
+    parser.add_argument("--month-index", type=int, default=0)
+    parser.add_argument("--num-months", type=int, default=1)
+    parser.add_argument("--agent-method", type=str, default=None)
+    parser.add_argument("--market-type", type=str, default=None)
+    args = parser.parse_args()
+
+    print(f"Master (rank 0) initializing with {size - 1} worker(s)")
+
+    if 'WORK' in os.environ:
+        OUTPUT_DIR = os.path.join(os.environ['WORK'], 'LEC_output')
+        print(f"Running on LiDO3 - output to: {OUTPUT_DIR}")
+    else:
+        OUTPUT_DIR = 'output'
+        print(f"Running locally - output to: {OUTPUT_DIR}")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    from mesa_model import model_MPI
+    from data.csv_writer import EntryWriter
+    import psutil
+
+    model = model_MPI.initialize_model(args)
+    process = psutil.Process()
+
+    agent_method_str = args.agent_method if args.agent_method is not None else model.agent_method
+    market_type_str = args.market_type if args.market_type is not None else model.market_type
+    combined_identifier = f"{args.month_index}_{agent_method_str}_{market_type_str}"
+    subnet_filters = {}
+
+    print(f"DEBUG: Creating writer with identifier={combined_identifier}")
+
+    writer = EntryWriter(
+        target_subnets=model.target_subnets,
+        buffer_size=30,
+        month_index=combined_identifier
+    )
+
+    rsi_aggregator = RSIMonthlyAggregator()
+    hhi_aggregator = HHIMonthlyAggregator()
+    li_aggregator = LIMonthlyAggregator()
+    adj_tns_aggregator = AdjTNSMonthlyAggregator()
+    battery_inventory_conventional = BatteryWeightedCostInventory()
+
+    for subnet in model.target_subnets:
+        subnet_key = subnet.replace('.', '_')
+        subnet_filters[subnet_key] = getattr(model, subnet_key)
+
+    step_times = []
+    last_report = 0
+
+    for n in range(model.total_steps):
+        step_start = time.time()
+        print(f"=== Step {n+1}/{model.total_steps} | Date: {model.current_date} ===", flush=True)
+
+        if model.current_date == pd.Timestamp("2023-01-07 11:00"):
+            print("Mid-year reached, changing market conditions")
+
+        if n % 10 == 0:
+            mem_start = process.memory_info().rss / (1024**2)
+
+        model.step()
+        result = model.results[int(model.stepcount)]
+
+        current_market_price = model.market_price[
+        model.market_price["time"] == model.current_date]["price"].values[0]
+
+# Replace this when you have a separate DA reference series
+        current_da_price = current_market_price
+
+        adj_tns_metrics = _compute_adj_tns_both_cases(
+        results=result,
+        current_date=model.current_date,
+        clearing_price=current_market_price,
+        da_price=current_da_price,
+        battery_inventory_conventional=battery_inventory_conventional,
+)
+
+        adj_tns_aggregator.add(adj_tns_metrics)
+
+        # Temporary debug block if you want to confirm keys/columns once
+        if n == model.total_steps - 1:
+            print("Result keys:", result.keys())
+
+            if "supply" in result:
+                print("Supply exists")
+                print(type(result["supply"]))
+                if hasattr(result["supply"], "columns"):
+                    print("Supply columns:", result["supply"].columns.tolist())
+            else:
+                print("Supply does NOT exist")
+
+            if "demand" in result:
+                print("Demand exists")
+                print(type(result["demand"]))
+                if hasattr(result["demand"], "columns"):
+                    print("Demand columns:", result["demand"].columns.tolist())
+            else:
+                print("Demand does NOT exist")
+
+            if "agents" in result:
+                print("Agents exists")
+                print(type(result["agents"]))
+                if hasattr(result["agents"], "columns"):
+                    print("Agents columns:", result["agents"].columns.tolist())
+            else:
+                print("Agents does NOT exist")
+
+        rsi_metrics = _compute_rsi_metrics(result, model.current_date)
+        rsi_aggregator.add(rsi_metrics)
+
+        hhi_metrics = _compute_hhi_metrics(result, model.current_date)
+        hhi_aggregator.add(hhi_metrics)
+
+        current_market_price = model.market_price[
+        model.market_price["time"] == model.current_date]["price"].values[0]
+
+        li_metrics = _compute_li_metrics(result, model.current_date, current_market_price)
+        li_aggregator.add(li_metrics)
+
+        if n % 10 == 0:
+            mem_after_step = process.memory_info().rss / (1024**2)
+            writer_buffers = len(writer.buffers['lec']) + len(writer.buffers['non_lec'])
+            print(
+                f"MEM[{n}] start:{mem_start:.0f} after_step:{mem_after_step:.0f} "
+                f"(+{mem_after_step-mem_start:.1f}) bufs:{writer_buffers} results:{len(model.results)}",
+                flush=True
+            )
+
+        step_time = time.time() - step_start
+        step_times.append(step_time)
+
+        writer.write_entry(
+            result,
+            model.market_price[model.market_price["time"] == model.current_date]["price"].values[0],
+            model.market_price_margin_sell,
+            model.market_price_margin_buy,
+            model.current_date,
+            market_type=model.market_type,
+            subnet_filters=subnet_filters
+        )
+
+        if n > 0 and n % 100 == 0 and n != last_report:
+            avg_time = sum(step_times[-100:]) / min(100, len(step_times))
+            remaining_steps = model.total_steps - n
+            eta_hours = (remaining_steps * avg_time) / 3600
+            print(
+                f"Step {n}/{model.total_steps} | Avg: {avg_time:.2f}s/step | "
+                f"ETA: {eta_hours:.1f}h ({eta_hours/24:.1f} days)",
+                flush=True
+            )
+            last_report = n
+
+        if n % 96 == 0:
+            print("Simulation completed a day")
+
+    total_time = sum(step_times)
+    avg_time = total_time / len(step_times)
+    print(f"\n=== Simulation Complete ===")
+    print(f"Total steps: {model.total_steps}")
+    print(f"Total time: {total_time/3600:.2f} hours ({total_time/86400:.2f} days)")
+    print(f"Average: {avg_time:.2f}s/step")
+    print(f"Output directory: {OUTPUT_DIR}")
+
+    rsi_aggregator.write_outputs(OUTPUT_DIR, combined_identifier)
+    hhi_aggregator.write_outputs(OUTPUT_DIR, combined_identifier)
+    li_aggregator.write_outputs(OUTPUT_DIR, combined_identifier)
+    adj_tns_aggregator.write_outputs(OUTPUT_DIR, combined_identifier)
+
+    writer.close()
+    print("All files written and closed")
+
+    num_workers = size - 1
+    if num_workers > 0:
+        for worker in range(1, size):
+            comm.send(None, dest=worker, tag=99)
+        print("Sent termination signal to all workers")
+
+else:
+    print(f"Worker (rank {rank}) starting worker loop")
+    from mesa_model.worker_loop import run_worker_loop
+    run_worker_loop()
